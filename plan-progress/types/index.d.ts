@@ -36,6 +36,16 @@ export type PeerSession = {
 
 export type View = 'plan' | 'all'
 
+/** Work Claude left running in the background: a shell command, an MCP call, a subagent. */
+export type BgTask = {
+  id: string
+  label: string
+  kind: string
+  status: 'running' | 'completed' | 'failed' | 'killed'
+  startedAt: number
+  endedAt: number | null
+}
+
 declare module 'claude-code' {
   interface PluginState {
     'plan-progress': {
@@ -46,6 +56,7 @@ declare module 'claude-code' {
       lastPrompt: string
       isMuted: boolean
       closedFor: number
+      bg: Shaped<BgTask[]>
     }
   }
 }

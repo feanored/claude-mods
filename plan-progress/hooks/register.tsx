@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { CoreEngineInterface, Register } from 'claude-code'
 
-import type { PeerSession, Phase, Plan, PlanTask, TaskStatus, View } from '../types'
+import type { BgTask, PeerSession, Phase, Plan, PlanTask, TaskStatus, View } from '../types'
 
 type Dollar = CoreEngineInterface
 
@@ -31,6 +31,9 @@ const now = atom({ plugin: 'plan-progress', key: 'now' } as const, 0)
 const lastPrompt = atom({ plugin: 'plan-progress', key: 'lastPrompt' } as const, '')
 const isMuted = atom({ plugin: 'plan-progress', key: 'isMuted' } as const, false)
 const closedFor = atom({ plugin: 'plan-progress', key: 'closedFor' } as const, 0)
+const bg = atom({ plugin: 'plan-progress', key: 'bg' } as const, [] as BgTask[], { shape: 'bg-1' })
+/** Finished background tasks stay listed this long, then drop off. */
+const BG_KEEP_MS = 10 * 60_000
 
 // ---------------------------------------------------------------------------
 // Pure helpers
@@ -176,6 +179,47 @@ function asStatus(s: unknown): TaskStatus | null {
 }
 
 // ---------------------------------------------------------------------------
+// Background tasks
+
+function bgEnded(s: string): BgTask['status'] {
+  if (/fail|error/i.test(s)) return 'failed'
+  if (/kill|stop|cancel/i.test(s)) return 'killed'
+  return 'completed'
+}
+
+function prettyTool(tool: string) {
+  const mcp = /^mcp__(.+?)__(.+)$/.exec(tool)
+  const [, server = '', name = ''] = mcp ?? []
+  return mcp ? `${server}: ${name.replace(/_/g, ' ')}` : tool
+}
+
+/** The background task a finished tool call started, if it started one. */
+function bgFromCall(tool: string, input: Record<string, unknown>, result: Record<string, unknown>, text: string, at: number): BgTask | null {
+  const str = (k: string) => (typeof input[k] === 'string' ? (input[k] as string) : '')
+  const shellId = typeof result.backgroundTaskId === 'string' ? result.backgroundTaskId : null
+  const moved = /background as (?:task )?([A-Za-z0-9_-]{4,})/i.exec(text)
+  const id = shellId ?? moved?.[1] ?? null
+  if (id === null) return null
+  const label =
+    str('description') ||
+    (str('command') ? oneLine(str('command'), 80) : '') ||
+    prettyTool(tool)
+  const kind = tool === 'Bash' || tool === 'PowerShell' ? 'shell' : tool === 'Agent' ? 'agent' : 'tool'
+  return { id, label: oneLine(label, 90), kind, status: 'running', startedAt: at, endedAt: null }
+}
+
+function pruneBg(list: BgTask[], at: number): BgTask[] {
+  return list.filter(t => t.endedAt === null || at - t.endedAt < BG_KEEP_MS).slice(-20)
+}
+
+async function changeBg($: Dollar, fn: (list: BgTask[], at: number) => BgTask[]) {
+  const at = await $.clock.now()
+  const next = await update($, bg, list => pruneBg(fn(list, at), at))
+  await update($, now, () => at)
+  showStatus($, await read($, plan), at, next)
+}
+
+// ---------------------------------------------------------------------------
 // Per-load module values (recomputed by session.start after a reload)
 
 let sessionId = ''
@@ -233,21 +277,24 @@ async function changePlan($: Dollar, fn: (p: Plan, at: number) => Plan) {
   const at = await $.clock.now()
   const next = await update($, plan, p => settle(fn(p, at), at))
   await update($, now, () => at)
-  showStatus($, next, at)
+  showStatus($, next, at, await read($, bg))
   await maybeOpen($, next)
   await publish($)
   return next
 }
 
-function showStatus($: Dollar, p: Plan, at: number) {
+function showStatus($: Dollar, p: Plan, at: number, tasks: BgTask[]) {
   const { total, done, pct } = counts(p)
+  const running = tasks.filter(t => t.status === 'running').length
+  const bgPart = running > 0 ? `${running} in background` : ''
   if (total === 0) {
-    $.ui.status(undefined)
+    $.ui.status(bgPart ? `Plan Progress · ${bgPart}` : undefined)
     return
   }
   const phase = currentPhase(p)
   $.ui.status(
-    `Plan ${done}/${total} · ${pct}%${phase ? ` · ${PHASE_LABEL[phase]}` : ''} · ${elapsed(p, at)}`,
+    `Plan ${done}/${total} · ${pct}%${phase ? ` · ${PHASE_LABEL[phase]}` : ''} · ${elapsed(p, at)}` +
+      (bgPart ? ` · ${bgPart}` : ''),
   )
 }
 
@@ -313,9 +360,14 @@ export const register: Register = on => {
         const p = await read($, plan)
         const at = await $.clock.now()
         const isRunning = p.startedAt !== null && p.finishedAt === null && p.tasks.length > 0
-        if (isRunning) {
+        const tasks = await read($, bg)
+        const hasBg = tasks.some(t => t.status === 'running')
+        if (isRunning || hasBg) {
           await update($, now, () => at)
-          showStatus($, p, at)
+          showStatus($, p, at, tasks)
+        }
+        if (ticks % 30 === 0 && tasks.length > pruneBg(tasks, at).length) {
+          await update($, bg, list => pruneBg(list, at))
         }
         if (ticks % 15 === 0 && (isRunning || p.isGoal)) await publish($)
         if (ticks % 5 === 0 && (await read($, view)) === 'all') await refreshPeers($)
@@ -323,7 +375,7 @@ export const register: Register = on => {
     })
 
     const p = await read($, plan)
-    if (p.tasks.length > 0) showStatus($, p, await $.clock.now())
+    showStatus($, p, await $.clock.now(), await read($, bg))
 
     return started
   })
@@ -377,6 +429,11 @@ export const register: Register = on => {
     const input = e as unknown as Record<string, unknown>
     const result = (ran.result ?? {}) as Record<string, unknown>
     const prompt = await read($, lastPrompt)
+
+    const started = bgFromCall(tool, input, result, ran.text ?? '', await $.clock.now())
+    if (started !== null) {
+      await changeBg($, list => [...list.filter(t => t.id !== started.id), started])
+    }
 
     switch (tool) {
       case 'TaskCreate': {
@@ -531,6 +588,47 @@ export const register: Register = on => {
     return { text: `Plan Progress opened${v === 'all' ? ' (All tasks)' : ''}.` }
   })
 
+  // A background task's notification arrives as a row: mark that task finished.
+  on('session.append', async ($, e, next) => {
+    const stored = await next(e)
+    if (e.message.role !== 'user' && e.message.type !== 'user') return stored
+    const text = JSON.stringify(e.message.content ?? '')
+    const id = /<task-id>\s*([A-Za-z0-9_-]+)\s*<\/task-id>/.exec(text)?.[1]
+    if (id === undefined) return stored
+    const status = /<status>\s*([a-z_]+)\s*<\/status>/i.exec(text)?.[1] ?? 'completed'
+    const summary = /<summary>([\s\S]*?)<\/summary>/.exec(text)?.[1]
+    await changeBg($, (list, at) => {
+      const known = list.find(t => t.id === id)
+      if (known === undefined) {
+        // Started before this mod loaded: list it as already finished.
+        const label = oneLine((summary ?? id).replace(/\\n|\\"/g, ' ').replace(/^Background command "|" completed.*$/g, ''), 90)
+        return [...list, { id, label, kind: 'task', status: bgEnded(status), startedAt: at, endedAt: at }]
+      }
+      return list.map(t => (t.id === id ? { ...t, status: bgEnded(status), endedAt: at } : t))
+    })
+    return stored
+  }).catch(($, e, next) => next(e))
+
+  // At each turn's end the engine lists what is still running: the source of truth.
+  on('classic.Stop', async ($, e, next) => {
+    const ran = await next(e)
+    const live = (e as { background_tasks?: { id: string; type: string; status: string; description: string; command?: string }[] }).background_tasks
+    if (!Array.isArray(live)) return ran
+    await changeBg($, (list, at) => {
+      const liveIds = new Set(live.map(t => t.id))
+      const kept = list.map(t =>
+        t.status === 'running' && !liveIds.has(t.id) ? { ...t, status: 'completed' as const, endedAt: at } : t,
+      )
+      for (const t of live) {
+        if (kept.some(k => k.id === t.id)) continue
+        const label = oneLine(t.description || t.command || t.type, 90)
+        kept.push({ id: t.id, label, kind: t.type, status: 'running', startedAt: at, endedAt: null })
+      }
+      return kept
+    })
+    return ran
+  }).catch(($, e, next) => next(e))
+
   // Remember a close by the person, so the pane doesn't pop back for this plan.
   on('ui.close', async ($, e, next) => {
     if (e.id === PANE && e.origin.kind === 'person') {
@@ -546,7 +644,38 @@ export const register: Register = on => {
     const v = await read($, view)
     const at = Math.max(await read($, now), p.startedAt ?? 0)
     const others = await read($, peers)
+    const tasks = await read($, bg)
     const width = Math.max(20, e.props.bodyColumns)
+
+    const runningBg = tasks.filter(t => t.status === 'running')
+    const bgSection =
+      tasks.length === 0 ? null : (
+        <Box flexDirection="column">
+          <Text dimColor>
+            Background · {runningBg.length} running
+            {tasks.length > runningBg.length ? ` · ${tasks.length - runningBg.length} finished` : ''}
+          </Text>
+          {[...runningBg, ...tasks.filter(t => t.status !== 'running').reverse()].map(t => {
+            const took = elapsed({ ...EMPTY, startedAt: t.startedAt, finishedAt: t.endedAt }, at)
+            return t.status === 'running' ? (
+              <Text wrap="truncate-end">
+                <Text color="warning">⟳ </Text>
+                <Text bold>{t.label}</Text>
+                <Text dimColor> · {took}</Text>
+              </Text>
+            ) : (
+              <Text wrap="truncate-end">
+                <Text color={t.status === 'completed' ? 'success' : 'error'}>
+                  {t.status === 'completed' ? '✔ ' : '✖ '}
+                </Text>
+                <Text dimColor>
+                  {t.label} · {t.status === 'completed' ? took : t.status}
+                </Text>
+              </Text>
+            )
+          })}
+        </Box>
+      )
 
     const tabs = (
       <Box flexDirection="row" gap={1}>
@@ -642,10 +771,12 @@ export const register: Register = on => {
       return (
         <Box flexDirection="column" gap={1}>
           {tabs}
-          <Text dimColor>
-            No multi-step task yet. This pane fills in when Claude builds a task list or a /goal
-            is set.
-          </Text>
+          {bgSection ?? (
+            <Text dimColor>
+              No multi-step task yet. This pane fills in when Claude builds a task list, sets a
+              /goal or leaves work running in the background.
+            </Text>
+          )}
         </Box>
       )
     }
@@ -704,6 +835,7 @@ export const register: Register = on => {
             <Text dimColor>… {p.tasks.length - from - room} more</Text>
           )}
         </Box>
+        {bgSection}
       </Box>
     )
   })

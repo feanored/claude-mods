@@ -1,6 +1,6 @@
 {
   "name": "plan-progress",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A pane tracking Claude's goal, phase, task checklist, progress and elapsed time, an All tasks view of other sessions, and a chime when a turn ends.",
   "types": "./types/index.d.ts"
 }

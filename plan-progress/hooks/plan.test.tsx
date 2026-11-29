@@ -62,6 +62,38 @@ test('the checklist ticks off and the bar counts, on every surface', async ($, o
   }
 })
 
+test('background tasks show as running, then finished', async ($, on) => {
+  mock.clock(on, { now: 2_000_000 })
+  on('ui.panes', () => ({ value: [] }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.status', () => ({ value: undefined }))
+  on('tool.call', () => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'bk42' } }))
+
+  await $.tool.call({ tool: 'Bash', command: 'sleep 99', description: 'Render the vertical layout', run_in_background: true })
+
+  const running = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await running.find({ type: 'Text', text: /Background · 1 running/ }))?.text).toBeDefined()
+  expect((await running.find({ type: 'Text', text: /Render the vertical layout/ }))?.text).toContain('⟳')
+  await running.unmount()
+
+  // How a real notification arrives: a user row by the delivery door.
+  await $.session.append({
+    door: 'delivery',
+    origin: { kind: 'task-notification' },
+    uuid: 'n-1',
+    message: {
+      type: 'user',
+      role: 'user',
+      content: [{ type: 'text', text: '<task-notification><task-id>bk42</task-id><status>completed</status></task-notification>' }],
+    },
+  } as Parameters<typeof $.session.append>[0])
+
+  const done = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await done.find({ type: 'Text', text: /0 running · 1 finished/ }))?.text).toBeDefined()
+  expect((await done.find({ type: 'Text', text: /Render the vertical layout/ }))?.text).toContain('✔')
+  await done.unmount()
+})
+
 test('the All tasks view opens from its tab', async ($, on) => {
   mock.clock(on, { now: 5_000 })
   on('ui.panes', () => ({ value: [] }))
